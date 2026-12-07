@@ -1,0 +1,193 @@
+---
+- name: Deploy NTBTECH Proxmox Cluster Monitoring
+  hosts: DEMO-MONITOR
+  become: true
+  gather_facts: false
+
+  vars:
+    monitoring_dir: /opt/ntbtech/monitoring
+
+    proxmox_scrape_job:
+      job_name: pve
+      scrape_interval: 60s
+      scrape_timeout: 45s
+      metrics_path: /pve
+      params:
+        module:
+          - default
+      static_configs:
+        - targets:
+            - 192.0.2.10
+          labels:
+            cluster_collect: "1"
+        - targets:
+            - 192.0.2.20
+          labels:
+            cluster_collect: "1"
+      relabel_configs:
+        - source_labels: [__address__]
+          target_label: __param_target
+        - source_labels: [__param_target]
+          target_label: instance
+        - source_labels: [cluster_collect]
+          target_label: __param_cluster
+        - target_label: __param_node
+          replacement: "1"
+        - target_label: __address__
+          replacement: pve-exporter:9221
+
+    node_scrape_job:
+      job_name: pve-node-exporter
+      scrape_interval: 15s
+      metrics_path: /metrics
+      static_configs:
+        - targets: ['192.0.2.10:9100']
+          labels:
+            hostname: NODE-A
+            environment: NTBTECH
+        - targets: ['192.0.2.20:9100']
+          labels:
+            hostname: NODE-B
+            environment: NTBTECH
+
+  tasks:
+    - name: Read current Prometheus configuration
+      ansible.builtin.slurp:
+        src: "{{ monitoring_dir }}/configs/prometheus/prometheus.yml"
+      register: existing_config
+
+    - name: Parse existing configuration
+      ansible.builtin.set_fact:
+        current_config: "{{ existing_config.content | b64decode | from_yaml }}"
+
+    - name: Verify existing configuration structure
+      ansible.builtin.assert:
+        that:
+          - current_config is mapping
+          - current_config.scrape_configs is defined
+          - current_config.scrape_configs is sequence
+
+    - name: Determine whether the two managed jobs already match
+      ansible.builtin.set_fact:
+        jobs_match: >-
+          {{ (current_config.scrape_configs | selectattr('job_name', 'equalto', 'pve') | list == [proxmox_scrape_job])
+             and (current_config.scrape_configs | selectattr('job_name', 'equalto', 'pve-node-exporter') | list == [node_scrape_job]) }}
+
+    - name: Merge managed jobs while retaining all other configuration
+      ansible.builtin.set_fact:
+        updated_config: >-
+          {{ current_config | combine({'scrape_configs':
+            (current_config.scrape_configs | rejectattr('job_name', 'in', ['pve', 'pve-node-exporter']) | list)
+            + [proxmox_scrape_job, node_scrape_job]}) }}
+
+    - name: Validate existing Docker Compose configuration
+      ansible.builtin.command:
+        cmd: docker compose config --quiet
+        chdir: "{{ monitoring_dir }}"
+      changed_when: false
+
+    - name: Check currently running Prometheus configuration
+      ansible.builtin.command:
+        argv: [docker, exec, ntb-prometheus, promtool, check, config, /etc/prometheus/prometheus.yml]
+      changed_when: false
+
+    - name: Check existing Prometheus targets
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/api/v1/targets
+        status_code: 200
+      register: before_targets
+
+    - name: Decide whether configuration activation is needed
+      ansible.builtin.set_fact:
+        activation_needed: >-
+          {{ not (jobs_match | bool) or
+             (before_targets.json.data.activeTargets | selectattr('labels.job', 'equalto', 'pve-node-exporter') | list | length != 2) or
+             (before_targets.json.data.activeTargets | selectattr('labels.job', 'equalto', 'pve') | list | length != 2) }}
+
+    - name: Apply validated configuration only when needed
+      when: activation_needed | bool
+      block:
+        - name: Identify existing Prometheus image without pulling updates
+          ansible.builtin.command:
+            argv: [docker, inspect, --format, '{% raw %}{{.Image}}{% endraw %}', ntb-prometheus]
+          register: prometheus_image
+          changed_when: false
+
+        - name: Write candidate configuration
+          ansible.builtin.copy:
+            dest: "{{ monitoring_dir }}/configs/prometheus/prometheus.candidate.yml"
+            content: "{{ (current_config if jobs_match | bool else updated_config) | to_nice_yaml(indent=2) }}"
+            mode: '0644'
+
+        - name: Validate candidate and existing rules with current Prometheus image
+          ansible.builtin.command:
+            argv:
+              - docker
+              - run
+              - --rm
+              - --entrypoint
+              - /bin/promtool
+              - -v
+              - "{{ monitoring_dir }}/configs/prometheus:/etc/prometheus:ro"
+              - "{{ prometheus_image.stdout }}"
+              - check
+              - config
+              - /etc/prometheus/prometheus.candidate.yml
+          changed_when: false
+
+        - name: Activate candidate with backup
+          ansible.builtin.copy:
+            src: "{{ monitoring_dir }}/configs/prometheus/prometheus.candidate.yml"
+            dest: "{{ monitoring_dir }}/configs/prometheus/prometheus.yml"
+            remote_src: true
+            backup: true
+            mode: '0644'
+          register: activated_config
+
+        - name: Recreate only Prometheus to remount configuration
+          ansible.builtin.command:
+            cmd: docker compose up -d --no-deps --force-recreate --pull never prometheus
+            chdir: "{{ monitoring_dir }}"
+
+        - name: Wait for Prometheus readiness
+          ansible.builtin.uri:
+            url: http://127.0.0.1:9090/-/ready
+            status_code: 200
+          register: readiness
+          retries: 30
+          delay: 2
+          until: readiness.status | default(0) == 200
+
+      rescue:
+        - name: Restore previous configuration if activation changed it
+          ansible.builtin.copy:
+            src: "{{ activated_config.backup_file }}"
+            dest: "{{ monitoring_dir }}/configs/prometheus/prometheus.yml"
+            remote_src: true
+            mode: '0644'
+          when: activated_config.backup_file is defined
+
+        - name: Recreate Prometheus with restored configuration
+          ansible.builtin.command:
+            cmd: docker compose up -d --no-deps --force-recreate --pull never prometheus
+            chdir: "{{ monitoring_dir }}"
+          when: activated_config.backup_file is defined
+
+        - name: Report deployment failure
+          ansible.builtin.fail:
+            msg: Prometheus activation failed. Previous configuration restored if changed. Review failed task output.
+
+    - name: Verify both API targets and both physical targets are healthy
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/api/v1/targets
+        status_code: 200
+      register: targets
+      retries: 30
+      delay: 5
+      until: >-
+        (targets.json.data.activeTargets | default([]) | selectattr('labels.job', 'equalto', 'pve') | selectattr('health', 'equalto', 'up') | list | length == 2) and
+        (targets.json.data.activeTargets | default([]) | selectattr('labels.job', 'equalto', 'pve-node-exporter') | selectattr('health', 'equalto', 'up') | list | length == 2)
+
+    - name: Report completed integration
+      ansible.builtin.debug:
+        msg: Both Proxmox API targets and both physical Node Exporter targets are UP.

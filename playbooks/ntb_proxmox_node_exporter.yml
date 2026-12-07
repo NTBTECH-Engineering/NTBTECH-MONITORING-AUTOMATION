@@ -1,0 +1,81 @@
+---
+- name: Deploy NTBTECH Proxmox Physical Node Monitoring
+  hosts: all
+  become: true
+  gather_facts: true
+  serial: 1
+
+  vars:
+    node_exporter_ips:
+      node-a: "192.0.2.10"
+      node-b: "192.0.2.20"
+
+  tasks:
+
+    - name: Confirm target is a Proxmox host
+      ansible.builtin.stat:
+        path: /usr/bin/pveversion
+      register: pve_binary
+
+    - name: Protect against incorrect deployment targets
+      ansible.builtin.assert:
+        that:
+          - pve_binary.stat.exists
+          - ansible_hostname | lower in node_exporter_ips
+        fail_msg: This playbook must run only on NODE-A or NODE-B.
+
+    - name: Install Prometheus Node Exporter
+      ansible.builtin.apt:
+        name: prometheus-node-exporter
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Configure Node Exporter
+      ansible.builtin.lineinfile:
+        path: /etc/default/prometheus-node-exporter
+        regexp: '^ARGS='
+        line: >-
+          ARGS="--web.listen-address={{
+          node_exporter_ips[ansible_hostname | lower]
+          }}:9100 --collector.systemd --collector.processes --collector.zfs"
+        backup: true
+      notify: Restart Node Exporter
+
+    - name: Enable Node Exporter
+      ansible.builtin.systemd:
+        name: prometheus-node-exporter
+        enabled: true
+        state: started
+
+    - name: Apply service configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify Node Exporter metrics
+      ansible.builtin.uri:
+        url: >-
+          http://{{ node_exporter_ips[ansible_hostname | lower] }}:9100/metrics
+        status_code: 200
+        return_content: true
+      register: exporter_metrics
+      retries: 5
+      delay: 5
+      until:
+        - exporter_metrics.status | default(0) == 200
+        - "'node_cpu_seconds_total' in (exporter_metrics.content | default(''))"
+
+    - name: Display deployment status
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ ansible_hostname }}"
+          - "Node Exporter successfully deployed"
+          - "CPU, memory, disk and network collectors enabled"
+          - "ZFS, systemd and process collectors enabled"
+          - "Monitoring port: 9100"
+
+  handlers:
+
+    - name: Restart Node Exporter
+      ansible.builtin.systemd:
+        name: prometheus-node-exporter
+        state: restarted

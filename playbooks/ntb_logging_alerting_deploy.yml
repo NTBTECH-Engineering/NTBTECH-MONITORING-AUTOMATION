@@ -1,0 +1,303 @@
+---
+- name: Deploy NTBTECH Logging and Alerting Platform
+  hosts: DEMO-MONITOR
+  become: true
+  gather_facts: true
+
+  vars:
+    monitoring_dir: /opt/ntbtech/monitoring
+
+  tasks:
+
+    - name: Create logging and alerting directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ monitoring_dir }}/configs/loki"
+        - "{{ monitoring_dir }}/configs/alloy"
+        - "{{ monitoring_dir }}/configs/alertmanager"
+        - "{{ monitoring_dir }}/configs/grafana/datasources"
+
+    - name: Create Loki persistent storage
+      ansible.builtin.file:
+        path: "{{ monitoring_dir }}/data/loki"
+        state: directory
+        owner: "10001"
+        group: "10001"
+        mode: "0750"
+
+    - name: Create Alertmanager persistent storage
+      ansible.builtin.file:
+        path: "{{ monitoring_dir }}/data/alertmanager"
+        state: directory
+        owner: "65534"
+        group: "65534"
+        mode: "0750"
+
+    - name: Create persistent journal directory
+      ansible.builtin.file:
+        path: /var/log/journal
+        state: directory
+        owner: root
+        group: systemd-journal
+        mode: "2755"
+
+    - name: Flush system journal to persistent storage
+      ansible.builtin.command: journalctl --flush
+      changed_when: false
+
+    - name: Configure Loki
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/loki/loki.yml"
+        mode: "0644"
+        content: |
+          auth_enabled: false
+
+          server:
+            http_listen_port: 3100
+
+          common:
+            instance_addr: 127.0.0.1
+            path_prefix: /loki
+            storage:
+              filesystem:
+                chunks_directory: /loki/chunks
+                rules_directory: /loki/rules
+            replication_factor: 1
+            ring:
+              kvstore:
+                store: inmemory
+
+          schema_config:
+            configs:
+              - from: 2024-01-01
+                store: tsdb
+                object_store: filesystem
+                schema: v13
+                index:
+                  prefix: index_
+                  period: 24h
+
+          limits_config:
+            retention_period: 168h
+            allow_structured_metadata: true
+
+          compactor:
+            working_directory: /loki/compactor
+            retention_enabled: true
+            delete_request_store: filesystem
+
+    - name: Configure Grafana Alloy
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/alloy/config.alloy"
+        mode: "0644"
+        content: |
+          logging {
+            level = "info"
+          }
+
+          loki.relabel "journal" {
+            forward_to = []
+
+            rule {
+              source_labels = ["__journal__systemd_unit"]
+              target_label = "unit"
+            }
+          }
+
+          loki.source.journal "demo_monitor" {
+            path = "/var/log/journal"
+            max_age = "1h"
+            labels = {
+              host = "demo-monitor",
+              environment = "ntbtech",
+              source = "journal",
+            }
+            relabel_rules = loki.relabel.journal.rules
+            forward_to = [loki.write.local.receiver]
+          }
+
+          loki.write "local" {
+            endpoint {
+              url = "http://loki:3100/loki/api/v1/push"
+            }
+          }
+
+    - name: Configure Alertmanager
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/alertmanager/alertmanager.yml"
+        mode: "0644"
+        content: |
+          global:
+            resolve_timeout: 5m
+
+          route:
+            receiver: ntbtech-default
+            group_by:
+              - alertname
+              - instance
+            group_wait: 30s
+            group_interval: 5m
+            repeat_interval: 4h
+
+          receivers:
+            - name: ntbtech-default
+
+    - name: Configure Grafana Loki datasource
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/grafana/datasources/loki.yml"
+        mode: "0644"
+        content: |
+          apiVersion: 1
+
+          datasources:
+            - name: Loki
+              uid: ntbtech-loki
+              type: loki
+              access: proxy
+              url: http://loki:3100
+              isDefault: false
+              editable: false
+      register: loki_datasource
+
+    - name: Create logging and alerting Compose configuration
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/compose.logging.yml"
+        mode: "0644"
+        content: |
+          services:
+
+            loki:
+              image: grafana/loki:latest
+              container_name: ntb-loki
+              restart: unless-stopped
+              command:
+                - -config.file=/etc/loki/loki.yml
+              ports:
+                - "127.0.0.1:3100:3100"
+              volumes:
+                - ./configs/loki:/etc/loki:ro
+                - ./data/loki:/loki
+              networks:
+                - monitoring
+
+            alloy:
+              image: grafana/alloy:latest
+              container_name: ntb-alloy
+              restart: unless-stopped
+              user: "0:0"
+              command:
+                - run
+                - --server.http.listen-addr=0.0.0.0:12345
+                - --storage.path=/var/lib/alloy/data
+                - /etc/alloy/config.alloy
+              ports:
+                - "127.0.0.1:12345:12345"
+              volumes:
+                - ./configs/alloy:/etc/alloy:ro
+                - /var/log/journal:/var/log/journal:ro
+                - /etc/machine-id:/etc/machine-id:ro
+                - alloy_data:/var/lib/alloy/data
+              networks:
+                - monitoring
+              depends_on:
+                - loki
+
+            alertmanager:
+              image: prom/alertmanager:latest
+              container_name: ntb-alertmanager
+              restart: unless-stopped
+              command:
+                - --config.file=/etc/alertmanager/alertmanager.yml
+                - --storage.path=/alertmanager
+                - --cluster.listen-address=
+              ports:
+                - "127.0.0.1:9093:9093"
+              volumes:
+                - ./configs/alertmanager:/etc/alertmanager:ro
+                - ./data/alertmanager:/alertmanager
+              networks:
+                - monitoring
+
+          networks:
+            monitoring:
+              external: true
+              name: ntbtech-monitoring
+
+          volumes:
+            alloy_data:
+              name: ntbtech-alloy-data
+
+    - name: Validate Compose configuration
+      ansible.builtin.command:
+        cmd: >
+          docker compose
+          -p ntbtech-logging
+          -f compose.logging.yml
+          config --quiet
+        chdir: "{{ monitoring_dir }}"
+      changed_when: false
+
+    - name: Deploy logging and alerting containers
+      ansible.builtin.command:
+        cmd: >
+          docker compose
+          -p ntbtech-logging
+          -f compose.logging.yml
+          up -d
+        chdir: "{{ monitoring_dir }}"
+
+    - name: Wait for Loki
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3100/ready
+        status_code: 200
+      register: loki_health
+      retries: 30
+      delay: 5
+      until: loki_health.status | default(0) == 200
+
+    - name: Wait for Grafana Alloy
+      ansible.builtin.uri:
+        url: http://127.0.0.1:12345/-/ready
+        status_code: 200
+      register: alloy_health
+      retries: 30
+      delay: 5
+      until: alloy_health.status | default(0) == 200
+
+    - name: Wait for Alertmanager
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9093/-/ready
+        status_code: 200
+      register: alertmanager_health
+      retries: 30
+      delay: 5
+      until: alertmanager_health.status | default(0) == 200
+
+    - name: Restart Grafana to load Loki datasource
+      ansible.builtin.command:
+        cmd: docker restart ntb-grafana
+      when: loki_datasource.changed
+
+    - name: Wait for Grafana
+      ansible.builtin.uri:
+        url: http://192.0.2.70:3000/api/health
+        status_code: 200
+      register: grafana_health
+      retries: 30
+      delay: 5
+      until: grafana_health.status | default(0) == 200
+
+    - name: Display running monitoring containers
+      ansible.builtin.command:
+        cmd: docker ps
+      register: monitoring_status
+      changed_when: false
+
+    - name: Display deployment results
+      ansible.builtin.debug:
+        var: monitoring_status.stdout_lines

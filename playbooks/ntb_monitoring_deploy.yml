@@ -1,0 +1,198 @@
+---
+- name: Deploy NTBTECH Monitoring Platform
+  hosts: DEMO-MONITOR
+  become: true
+  gather_facts: true
+
+  vars:
+    monitoring_dir: /opt/ntbtech/monitoring
+
+  tasks:
+
+    - name: Check for existing monitoring Compose configuration
+      ansible.builtin.stat:
+        path: "{{ monitoring_dir }}/docker-compose.yml"
+      register: existing_compose
+
+    - name: Validate existing stack without redeploying it
+      when: existing_compose.stat.exists
+      block:
+        - name: Validate existing Compose file
+          ansible.builtin.command:
+            cmd: docker compose config --quiet
+            chdir: "{{ monitoring_dir }}"
+          changed_when: false
+        - name: Check existing Prometheus readiness
+          ansible.builtin.uri:
+            url: http://127.0.0.1:9090/-/ready
+            status_code: 200
+        - name: Check existing Grafana health
+          ansible.builtin.uri:
+            url: http://192.0.2.70:3000/api/health
+            status_code: 200
+        - name: Preserve running monitoring stack
+          ansible.builtin.debug:
+            msg: Existing stack validated. No bootstrap configuration was overwritten.
+        - name: Finish without redeploying existing stack
+          ansible.builtin.meta: end_host
+
+    - name: Create monitoring directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ monitoring_dir }}"
+        - "{{ monitoring_dir }}/configs/prometheus"
+        - "{{ monitoring_dir }}/configs/grafana"
+        - "{{ monitoring_dir }}/configs/grafana/datasources"
+
+    - name: Create Prometheus configuration
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/prometheus/prometheus.yml"
+        force: false
+        mode: "0644"
+        content: |
+          global:
+            scrape_interval: 15s
+            evaluation_interval: 15s
+
+          scrape_configs:
+            - job_name: prometheus
+              static_configs:
+                - targets:
+                    - localhost:9090
+
+            - job_name: demo-monitor
+              static_configs:
+                - targets:
+                    - 192.0.2.70:9100
+
+            - job_name: grafana
+              static_configs:
+                - targets:
+                    - grafana:3000
+
+    - name: Configure Grafana Prometheus datasource
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/grafana/datasources/prometheus.yml"
+        force: false
+        mode: "0644"
+        content: |
+          apiVersion: 1
+
+          datasources:
+            - name: Prometheus
+              type: prometheus
+              access: proxy
+              url: http://prometheus:9090
+              isDefault: true
+              editable: false
+
+    - name: Create Docker Compose configuration
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/docker-compose.yml"
+        force: false
+        mode: "0644"
+        content: |
+          services:
+
+            prometheus:
+              image: prom/prometheus:latest
+              container_name: ntb-prometheus
+              restart: unless-stopped
+              command:
+                - --config.file=/etc/prometheus/prometheus.yml
+                - --storage.tsdb.path=/prometheus
+                - --storage.tsdb.retention.time=30d
+                - --storage.tsdb.retention.size=20GB
+              ports:
+                - "127.0.0.1:9090:9090"
+              extra_hosts:
+                - "host.docker.internal:host-gateway"
+              volumes:
+                - ./configs/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+                - prometheus_data:/prometheus
+              networks:
+                - monitoring
+
+            grafana:
+              image: grafana/grafana:latest
+              container_name: ntb-grafana
+              restart: unless-stopped
+              ports:
+                - "192.0.2.70:3000:3000"
+              environment:
+                GF_SERVER_DOMAIN: demo-monitor.example.com
+                GF_USERS_ALLOW_SIGN_UP: "false"
+                GF_AUTH_ANONYMOUS_ENABLED: "false"
+              volumes:
+                - grafana_data:/var/lib/grafana
+                - ./configs/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+              networks:
+                - monitoring
+
+            node-exporter:
+              image: prom/node-exporter:latest
+              container_name: ntb-node-exporter
+              restart: unless-stopped
+              network_mode: host
+              pid: host
+              command:
+                - --path.rootfs=/host
+                - --web.listen-address=192.0.2.70:9100
+              volumes:
+                - /:/host:ro,rslave
+
+          networks:
+            monitoring:
+              name: ntbtech-monitoring
+              driver: bridge
+
+          volumes:
+            prometheus_data:
+              name: ntbtech-prometheus-data
+            grafana_data:
+              name: ntbtech-grafana-data
+
+    - name: Validate Docker Compose configuration
+      ansible.builtin.command:
+        cmd: docker compose config --quiet
+        chdir: "{{ monitoring_dir }}"
+      changed_when: false
+
+    - name: Deploy monitoring containers
+      ansible.builtin.command:
+        cmd: docker compose up -d
+        chdir: "{{ monitoring_dir }}"
+
+    - name: Wait for Grafana
+      ansible.builtin.uri:
+        url: http://192.0.2.70:3000/api/health
+        status_code: 200
+      register: grafana_health
+      retries: 30
+      delay: 5
+      until: grafana_health.status == 200
+
+    - name: Wait for Prometheus
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/-/ready
+        status_code: 200
+      register: prometheus_health
+      retries: 30
+      delay: 5
+      until: prometheus_health.status == 200
+
+    - name: Display running monitoring containers
+      ansible.builtin.command:
+        cmd: docker compose ps
+        chdir: "{{ monitoring_dir }}"
+      register: monitoring_status
+      changed_when: false
+
+    - name: Display deployment results
+      ansible.builtin.debug:
+        var: monitoring_status.stdout_lines

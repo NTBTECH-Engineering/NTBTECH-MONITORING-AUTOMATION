@@ -1,0 +1,144 @@
+---
+- name: Enable remote Proxmox syslog ingestion on DEMO-MONITOR
+  hosts: DEMO-MONITOR
+  become: true
+  gather_facts: true
+  vars:
+    monitoring_dir: /opt/ntbtech/monitoring
+    alloy_file: /opt/ntbtech/monitoring/configs/alloy/config.alloy
+    compose_file: /opt/ntbtech/monitoring/compose.logging.yml
+    syslog_port_line: '      - "192.0.2.70:1514:1514/tcp"'
+  tasks:
+    - name: Protect deployment target
+      ansible.builtin.assert:
+        that:
+          - "'192.0.2.70' in ansible_all_ipv4_addresses"
+    - name: Read existing configuration for rollback
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop:
+        - "{{ alloy_file }}"
+        - "{{ compose_file }}"
+      register: original_files
+      no_log: true
+    - name: Confirm existing configuration matches expected deployment
+      ansible.builtin.assert:
+        that:
+          - "'loki.write \"local\"' in (original_files.results[0].content | b64decode)"
+          - "'127.0.0.1:12345:12345' in (original_files.results[1].content | b64decode)"
+    - name: Confirm Alloy belongs to the existing Compose project
+      ansible.builtin.command:
+        argv: [docker, compose, -p, ntbtech-logging, -f, compose.logging.yml, ps, -q, alloy]
+        chdir: "{{ monitoring_dir }}"
+      register: existing_alloy
+      changed_when: false
+      failed_when: existing_alloy.rc != 0 or existing_alloy.stdout | trim == ''
+    - name: Configure and activate remote logging
+      block:
+        - name: Append managed remote receiver without replacing local journal collection
+          ansible.builtin.blockinfile:
+            path: "{{ alloy_file }}"
+            marker: '// {mark} NTBTECH PROXMOX SYSLOG'
+            backup: true
+            block: |
+              loki.relabel "proxmox_syslog" {
+                forward_to = []
+                rule {
+                  source_labels = ["__syslog_connection_ip_address"]
+                  regex = "192[.]0[.]2[.](10|20)"
+                  action = "keep"
+                }
+                rule {
+                  source_labels = ["__syslog_connection_ip_address"]
+                  regex = "192[.]0[.]2[.]10"
+                  target_label = "host"
+                  replacement = "node-a"
+                }
+                rule {
+                  source_labels = ["__syslog_connection_ip_address"]
+                  regex = "192[.]0[.]2[.]20"
+                  target_label = "host"
+                  replacement = "node-b"
+                }
+                rule {
+                  source_labels = ["__syslog_message_app_name"]
+                  target_label = "app"
+                }
+                rule {
+                  source_labels = ["__syslog_message_severity"]
+                  target_label = "severity"
+                }
+              }
+              loki.source.syslog "proxmox" {
+                listener {
+                  address = "0.0.0.0:1514"
+                  protocol = "tcp"
+                  syslog_format = "rfc5424"
+                  labels = {
+                    environment = "ntbtech",
+                    source = "syslog",
+                    job = "proxmox",
+                  }
+                }
+                relabel_rules = loki.relabel.proxmox_syslog.rules
+                forward_to = [loki.write.local.receiver]
+              }
+          register: alloy_edit
+        - name: Publish syslog on management address only
+          ansible.builtin.lineinfile:
+            path: "{{ compose_file }}"
+            insertafter: '^\s*-\s*"127\.0\.0\.1:12345:12345"\s*$'
+            line: "{{ syslog_port_line }}"
+            backup: true
+          register: compose_edit
+        - name: Validate Compose syntax
+          ansible.builtin.command:
+            argv: [docker, compose, -p, ntbtech-logging, -f, compose.logging.yml, config, --quiet]
+            chdir: "{{ monitoring_dir }}"
+          changed_when: false
+        - name: Validate Alloy syntax using installed container
+          ansible.builtin.command:
+            argv: [docker, exec, ntb-alloy, alloy, validate, /etc/alloy/config.alloy]
+          changed_when: false
+        - name: Inspect existing port mapping
+          ansible.builtin.command:
+            argv: [docker, port, ntb-alloy]
+          register: old_ports
+          changed_when: false
+        - name: Recreate only Alloy if required
+          ansible.builtin.command:
+            argv: [docker, compose, -p, ntbtech-logging, -f, compose.logging.yml, up, -d, --no-deps, --pull, never, --force-recreate, alloy]
+            chdir: "{{ monitoring_dir }}"
+          when: alloy_edit.changed or compose_edit.changed or '192.0.2.70:1514' not in old_ports.stdout
+        - name: Wait for Alloy readiness
+          ansible.builtin.uri:
+            url: http://127.0.0.1:12345/-/ready
+            status_code: 200
+          register: alloy_ready
+          until: alloy_ready.status | default(0) == 200
+          retries: 12
+          delay: 3
+        - name: Confirm syslog listener is reachable
+          ansible.builtin.wait_for:
+            host: 192.0.2.70
+            port: 1514
+            timeout: 20
+        - name: Confirm existing Loki remains healthy
+          ansible.builtin.uri:
+            url: http://127.0.0.1:3100/ready
+            status_code: 200
+      rescue:
+        - name: Restore original files
+          ansible.builtin.copy:
+            dest: "{{ item.source }}"
+            content: "{{ item.content | b64decode }}"
+            mode: '0644'
+          loop: "{{ original_files.results }}"
+          no_log: true
+        - name: Restore original Alloy service
+          ansible.builtin.command:
+            argv: [docker, compose, -p, ntbtech-logging, -f, compose.logging.yml, up, -d, --no-deps, --pull, never, --force-recreate, alloy]
+            chdir: "{{ monitoring_dir }}"
+        - name: Report failed deployment
+          ansible.builtin.fail:
+            msg: Remote receiver deployment failed; previous configuration restored. Review the first failed task.

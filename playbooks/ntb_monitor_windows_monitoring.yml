@@ -1,0 +1,93 @@
+---
+- name: Register Windows metrics on existing Prometheus
+  hosts: DEMO-MONITOR
+  gather_facts: false
+  become: true
+  vars:
+    monitoring_dir: /opt/ntbtech/monitoring
+    windows_hosts: [DEMO-DC-A, DEMO-DC-B, DEMO-CA, DEMO-WINDOWS]
+  tasks:
+    - name: Resolve Windows hosts using existing DNS
+      ansible.builtin.command:
+        argv: [getent, ahostsv4, '{{ item | lower }}.example.com']
+      loop: '{{ windows_hosts }}'
+      register: resolved
+      changed_when: false
+    - name: Build scrape targets from resolved addresses
+      ansible.builtin.set_fact:
+        windows_targets: '{{ (windows_targets | default([])) + [{"targets": [item.stdout.split()[0] ~ ":9182"], "labels": {"hostname": item.item, "environment": "NTBTECH"}}] }}'
+      loop: '{{ resolved.results }}'
+      loop_control:
+        label: '{{ item.item }}'
+    - name: Verify new metrics are reachable before changing Prometheus
+      ansible.builtin.uri:
+        url: 'http://{{ item.targets[0] }}/metrics'
+        return_content: true
+        timeout: 30
+      loop: '{{ windows_targets }}'
+      register: endpoint
+      failed_when: endpoint.status | default(0) != 200 or 'windows_cpu_' not in (endpoint.content | default(''))
+      loop_control:
+        label: '{{ item.labels.hostname }}'
+    - name: Read existing Prometheus configuration
+      ansible.builtin.slurp:
+        src: '{{ monitoring_dir }}/configs/prometheus/prometheus.yml'
+      register: existing
+    - name: Parse existing configuration
+      ansible.builtin.set_fact:
+        current_config: '{{ existing.content | b64decode | from_yaml }}'
+        windows_job: '{{ {"job_name": "windows-exporter", "scrape_interval": "30s", "scrape_timeout": "25s", "static_configs": windows_targets} }}'
+    - name: Preserve other scrape jobs and merge Windows targets
+      ansible.builtin.set_fact:
+        updated_config: '{{ current_config | combine({"scrape_configs": (current_config.scrape_configs | rejectattr("job_name", "equalto", "windows-exporter") | list) + [windows_job]}) }}'
+    - name: Apply configuration with backup and rollback
+      block:
+        - name: Identify current Prometheus image
+          ansible.builtin.command:
+            argv: [docker, inspect, --format, '{% raw %}{{.Image}}{% endraw %}', ntb-prometheus]
+          register: image
+          changed_when: false
+        - name: Write candidate
+          ansible.builtin.copy:
+            dest: '{{ monitoring_dir }}/configs/prometheus/prometheus.windows.candidate.yml'
+            content: '{{ updated_config | to_nice_yaml(indent=2) }}'
+            mode: '0644'
+        - name: Validate candidate and rule files
+          ansible.builtin.command:
+            argv: [docker, run, --rm, --entrypoint, /bin/promtool, -v, '{{ monitoring_dir }}/configs/prometheus:/etc/prometheus:ro', '{{ image.stdout }}', check, config, /etc/prometheus/prometheus.windows.candidate.yml]
+          changed_when: false
+        - name: Activate candidate
+          ansible.builtin.copy:
+            src: '{{ monitoring_dir }}/configs/prometheus/prometheus.windows.candidate.yml'
+            dest: '{{ monitoring_dir }}/configs/prometheus/prometheus.yml'
+            remote_src: true
+            backup: true
+            mode: '0644'
+          register: activated
+        - name: Reload by remounting only Prometheus if changed
+          ansible.builtin.command:
+            cmd: docker compose up -d --no-deps --force-recreate --pull never prometheus
+            chdir: '{{ monitoring_dir }}'
+          when: activated.changed
+        - name: Verify all new Windows targets are UP
+          ansible.builtin.uri:
+            url: http://127.0.0.1:9090/api/v1/targets
+          register: targets
+          retries: 24
+          delay: 5
+          until: (targets.json.data.activeTargets | default([]) | selectattr('labels.job', 'equalto', 'windows-exporter') | selectattr('health', 'equalto', 'up') | list | length) == (windows_hosts | length)
+      rescue:
+        - name: Restore previous configuration
+          ansible.builtin.copy:
+            src: '{{ activated.backup_file }}'
+            dest: '{{ monitoring_dir }}/configs/prometheus/prometheus.yml'
+            remote_src: true
+            mode: '0644'
+          when: activated.backup_file is defined
+        - name: Restore Prometheus service
+          ansible.builtin.command:
+            cmd: docker compose up -d --no-deps --force-recreate --pull never prometheus
+            chdir: '{{ monitoring_dir }}'
+          when: activated.backup_file is defined
+        - ansible.builtin.fail:
+            msg: Windows scrape integration failed. Previous configuration restored if changed.

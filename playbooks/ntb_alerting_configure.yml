@@ -1,0 +1,200 @@
+---
+- name: Configure NTBTECH Infrastructure Alerting
+  hosts: DEMO-MONITOR
+  become: true
+  gather_facts: false
+
+  vars:
+    monitoring_dir: /opt/ntbtech/monitoring
+
+  tasks:
+
+    - name: Create Prometheus alert rules directory
+      ansible.builtin.file:
+        path: "{{ monitoring_dir }}/configs/prometheus/rules"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create infrastructure alert rules
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/prometheus/rules/infrastructure.yml"
+        mode: "0644"
+        content: |
+          groups:
+            - name: ntbtech-infrastructure
+              rules:
+
+                - alert: MonitoringTargetDown
+                  expr: up == 0
+                  for: 2m
+                  labels:
+                    severity: critical
+                  annotations:
+                    summary: "NTBTECH monitoring target unavailable"
+                    description: "Prometheus cannot scrape a monitoring target."
+
+                - alert: HighCPUUsage
+                  expr: 100 * (1 - avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 85
+                  for: 5m
+                  labels:
+                    severity: warning
+                  annotations:
+                    summary: "High CPU utilization"
+                    description: "CPU utilization exceeds 85 percent."
+
+                - alert: HighMemoryUsage
+                  expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 85
+                  for: 5m
+                  labels:
+                    severity: warning
+                  annotations:
+                    summary: "High memory utilization"
+                    description: "Memory utilization exceeds 85 percent."
+
+                - alert: CriticalMemoryUsage
+                  expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 95
+                  for: 5m
+                  labels:
+                    severity: critical
+                  annotations:
+                    summary: "Critical memory utilization"
+                    description: "Memory utilization exceeds 95 percent."
+
+                - alert: HighDiskUsage
+                  expr: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 80
+                  for: 5m
+                  labels:
+                    severity: warning
+                  annotations:
+                    summary: "High root filesystem utilization"
+                    description: "Root filesystem utilization exceeds 80 percent."
+
+                - alert: CriticalDiskUsage
+                  expr: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 90
+                  for: 5m
+                  labels:
+                    severity: critical
+                  annotations:
+                    summary: "Critical root filesystem utilization"
+                    description: "Root filesystem utilization exceeds 90 percent."
+
+    - name: Read existing Prometheus configuration
+      ansible.builtin.slurp:
+        src: "{{ monitoring_dir }}/configs/prometheus/prometheus.yml"
+      register: prometheus_existing
+
+    - name: Parse existing Prometheus configuration
+      ansible.builtin.set_fact:
+        prometheus_config: "{{ prometheus_existing.content | b64decode | from_yaml }}"
+
+    - name: Configure Prometheus alert rules and Alertmanager
+      ansible.builtin.set_fact:
+        prometheus_updated: >-
+          {{
+            prometheus_config | combine({
+              'rule_files': ['/etc/prometheus/rules/*.yml'],
+              'alerting': {
+                'alertmanagers': [{
+                  'static_configs': [{
+                    'targets': ['alertmanager:9093']
+                  }]
+                }]
+              }
+            }, recursive=true)
+          }}
+
+    - name: Write candidate Prometheus configuration
+      ansible.builtin.copy:
+        dest: "{{ monitoring_dir }}/configs/prometheus/prometheus.candidate.yml"
+        content: "{{ prometheus_updated | to_nice_yaml(indent=2) }}"
+        mode: "0644"
+
+    - name: Create candidate configuration validation
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - --format
+          - "{% raw %}{{.Image}}{% endraw %}"
+          - ntb-prometheus
+      register: prometheus_image
+      changed_when: false
+
+    - name: Validate Prometheus configuration and alert rules
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - --rm
+          - --entrypoint
+          - /bin/promtool
+          - -v
+          - "{{ monitoring_dir }}/configs/prometheus:/etc/prometheus:ro"
+          - "{{ prometheus_image.stdout }}"
+          - check
+          - config
+          - /etc/prometheus/prometheus.candidate.yml
+      changed_when: false
+
+    - name: Activate validated Prometheus configuration
+      ansible.builtin.copy:
+        src: "{{ monitoring_dir }}/configs/prometheus/prometheus.candidate.yml"
+        dest: "{{ monitoring_dir }}/configs/prometheus/prometheus.yml"
+        remote_src: true
+        backup: true
+        mode: "0644"
+
+    - name: Add Prometheus rules volume to Docker Compose
+      ansible.builtin.lineinfile:
+        path: "{{ monitoring_dir }}/docker-compose.yml"
+        insertafter: 'prometheus\.yml:/etc/prometheus/prometheus\.yml:ro'
+        line: "      - ./configs/prometheus/rules:/etc/prometheus/rules:ro"
+
+    - name: Validate Docker Compose configuration
+      ansible.builtin.command:
+        cmd: docker compose config --quiet
+        chdir: "{{ monitoring_dir }}"
+      changed_when: false
+
+    - name: Apply Prometheus configuration
+      ansible.builtin.command:
+        cmd: docker compose up -d --no-deps --force-recreate prometheus
+        chdir: "{{ monitoring_dir }}"
+
+    - name: Wait for Prometheus readiness
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/-/ready
+        status_code: 200
+      register: prometheus_health
+      retries: 30
+      delay: 5
+      until: prometheus_health.status | default(0) == 200
+
+    - name: Verify Prometheus alert rules
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/api/v1/rules
+        return_content: true
+      register: alert_rules
+
+    - name: Verify Alertmanager integration
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/api/v1/alertmanagers
+        return_content: true
+      register: alertmanager_status
+      retries: 12
+      delay: 5
+      until: alertmanager_status.json.data.activeAlertmanagers | length > 0
+
+    - name: Display configured alert rules
+      ansible.builtin.debug:
+        var: alert_rules.json.data.groups
+
+    - name: Display Alertmanager integration
+      ansible.builtin.debug:
+        var: alertmanager_status.json.data
+
+    - name: Display deployment completion
+      ansible.builtin.debug:
+        msg: "NTBTECH Prometheus alerting configuration successful."

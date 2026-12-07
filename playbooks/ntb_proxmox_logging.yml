@@ -1,0 +1,111 @@
+---
+- name: Forward Proxmox system journal to DEMO-MONITOR
+  hosts: NODE-A,NODE-B
+  become: true
+  gather_facts: true
+  serial: 1
+  vars:
+    forwarding_file: /etc/rsyslog.d/60-ntbtech-proxmox.conf
+  tasks:
+    - name: Confirm target is a Proxmox host
+      ansible.builtin.stat:
+        path: /usr/bin/pveversion
+      register: pve_binary
+    - name: Protect against incorrect deployment targets
+      ansible.builtin.assert:
+        that:
+          - pve_binary.stat.exists
+          - inventory_hostname in ['NODE-A', 'NODE-B']
+          - "('192.0.2.10' in ansible_all_ipv4_addresses) or ('192.0.2.20' in ansible_all_ipv4_addresses)"
+    - name: Check receiver before touching logging configuration
+      ansible.builtin.wait_for:
+        host: 192.0.2.70
+        port: 1514
+        timeout: 10
+    - name: Install rsyslog only if missing
+      ansible.builtin.apt:
+        name: rsyslog
+        state: present
+        update_cache: false
+        lock_timeout: 60
+      register: rsyslog_install
+    - name: Check for conflicting journal inputs
+      ansible.builtin.shell: |
+        grep -Ei '^[[:space:]]*[^#].*(imjournal|\$ModLoad[[:space:]]+imjournal)' /etc/rsyslog.conf /etc/rsyslog.d/*.conf 2>/dev/null | grep -v '^{{ forwarding_file }}:' || true
+      register: existing_journal
+      changed_when: false
+    - name: Avoid duplicate journal readers
+      ansible.builtin.assert:
+        that: existing_journal.stdout | trim == ''
+        fail_msg: Existing imjournal configuration detected; integrate rather than duplicate it.
+    - name: Check whether forwarding file exists
+      ansible.builtin.stat:
+        path: "{{ forwarding_file }}"
+      register: prior_forwarding
+    - name: Read previous forwarding configuration
+      ansible.builtin.slurp:
+        src: "{{ forwarding_file }}"
+      when: prior_forwarding.stat.exists
+      register: prior_content
+    - name: Configure and validate log forwarding
+      block:
+        - name: Configure journal forwarding using input filter
+          ansible.builtin.copy:
+            dest: "{{ forwarding_file }}"
+            owner: root
+            group: root
+            mode: '0644'
+            backup: true
+            content: |
+              module(load="imjournal"
+                StateFile="ntbtech-proxmox-journal.state"
+                IgnorePreviousMessages="on")
+              if $inputname == "imjournal" then {
+                action(type="omfwd"
+                  target="192.0.2.70"
+                  port="1514"
+                  protocol="tcp"
+                  TCP_Framing="octet-counted"
+                  template="RSYSLOG_SyslogProtocol23Format"
+                  action.resumeRetryCount="-1"
+                  queue.type="LinkedList"
+                  queue.size="10000"
+                  queue.filename="ntbtech_proxmox_remote"
+                  queue.maxDiskSpace="100m"
+                  queue.saveOnShutdown="on")
+              }
+          register: forwarding_edit
+        - name: Validate complete rsyslog configuration
+          ansible.builtin.command: rsyslogd -N1
+          changed_when: false
+        - name: Activate forwarding without changing other services
+          ansible.builtin.systemd:
+            name: rsyslog
+            enabled: true
+            state: "{{ 'restarted' if forwarding_edit.changed else 'started' }}"
+        - name: Allow journal reader to initialize
+          ansible.builtin.pause:
+            seconds: 3
+        - name: Emit identifiable end-to-end test event
+          ansible.builtin.command:
+            argv: [logger, -t, ntbtech-logging-test, "NTBTECH centralized logging test {{ inventory_hostname }} {{ ansible_date_time.epoch }}"]
+          changed_when: false
+      rescue:
+        - name: Restore previous forwarding file if present
+          ansible.builtin.copy:
+            dest: "{{ forwarding_file }}"
+            content: "{{ prior_content.content | b64decode }}"
+            mode: '0644'
+          when: prior_forwarding.stat.exists
+        - name: Remove newly created forwarding file if absent before deployment
+          ansible.builtin.file:
+            path: "{{ forwarding_file }}"
+            state: absent
+          when: not prior_forwarding.stat.exists
+        - name: Restore rsyslog service
+          ansible.builtin.systemd:
+            name: rsyslog
+            state: restarted
+        - name: Report failed deployment
+          ansible.builtin.fail:
+            msg: Forwarding configuration failed and was rolled back. Review the first failed task.

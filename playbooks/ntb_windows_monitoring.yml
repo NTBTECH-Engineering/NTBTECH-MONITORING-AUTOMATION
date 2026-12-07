@@ -1,0 +1,67 @@
+
+---
+- name: Remediate NTBTECH Windows Exporter connectivity
+  hosts: DEMO-DC-A,DEMO-DC-B,DEMO-CA,DEMO-WINDOWS
+  gather_facts: false
+  serial: 1
+
+  tasks:
+    - name: Ensure Windows Exporter service is running
+      ansible.windows.win_service:
+        name: windows_exporter
+        start_mode: auto
+        state: started
+
+    - name: Validate local Windows Exporter metrics
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Stop'
+        $response = Invoke-WebRequest `
+          -Uri 'http://127.0.0.1:9182/metrics' `
+          -UseBasicParsing -TimeoutSec 30
+        if ($response.Content -notmatch '(?m)^windows_cpu_') {
+          throw 'Windows CPU metrics unavailable'
+        }
+        Write-Output 'Local metrics verified'
+      changed_when: false
+
+    - name: Configure restricted Windows Exporter firewall rule
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Stop'
+
+        $ruleName = 'NTBTECH-Windows-Exporter-9182'
+
+        $rule = Get-NetFirewallRule `
+          -Name $ruleName `
+          -ErrorAction SilentlyContinue
+
+        if ($rule) {
+          Remove-NetFirewallRule -Name $ruleName
+        }
+
+        New-NetFirewallRule `
+          -Name $ruleName `
+          -DisplayName 'NTBTECH Windows Exporter' `
+          -Description 'Allow metrics collection from DEMO-MONITOR only' `
+          -Direction Inbound `
+          -Action Allow `
+          -Protocol TCP `
+          -LocalPort 9182 `
+          -RemoteAddress '192.0.2.70' `
+          -Profile Any `
+          -Enabled True
+
+    - name: Display Windows Exporter listening addresses
+      ansible.windows.win_shell: |
+        Get-NetTCPConnection -LocalPort 9182 -State Listen |
+          Select-Object LocalAddress,LocalPort,State |
+          Format-Table -AutoSize
+      changed_when: false
+
+    - name: Display effective monitoring firewall rule
+      ansible.windows.win_shell: |
+        Get-NetFirewallRule `
+          -PolicyStore ActiveStore `
+          -Name 'NTBTECH-Windows-Exporter-9182' `
+          -ErrorAction Stop |
+          Format-List Name,Enabled,Direction,Action,Profile
+      changed_when: false
